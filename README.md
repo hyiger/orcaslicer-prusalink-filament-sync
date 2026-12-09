@@ -1,6 +1,6 @@
 # PrusaLink Filament Sync for OrcaSlicer
 
-Reads what each tool of a Prusa printer holds over PrusaLink, and selects the installed filament preset that matches it for that tool's filament slot. Requires OrcaSlicer 2.5.0-rc or later.
+Reads what each tool of a Prusa printer holds over PrusaLink, and selects the installed filament preset that matches it for that tool's filament slot. It also sets each extruder of the printer preset to its tool's nozzle. Requires OrcaSlicer 2.5.0-rc or later.
 
 ## Using it
 
@@ -8,7 +8,7 @@ Reads what each tool of a Prusa printer holds over PrusaLink, and selects the in
 2. Give it the printer's PrusaLink address and login (see [Settings](#settings)).
 3. Run **Sync filaments from PrusaLink**.
 
-It reads the vendor, material and color loaded in each tool of the printer, and shows the preset it picked for each filament slot. Press OK to select them. Tool 1 goes in slot 1, tool 2 in slot 2, and so on. When more than one preset fits a tool as well, such as `Snow White` and `Translucent White` for a tool the printer calls White, it shows a list for that slot instead, with its best guess first. Pick one in each list and press Select.
+It reads the vendor, material and color loaded in each tool of the printer, and each tool's nozzle. It shows the nozzle it sets for each extruder that differs (see [Nozzles](#nozzles)) and the preset it picked for each filament slot. Press OK to make the changes. Tool 1 goes in slot 1 and extruder 1, tool 2 in slot 2 and extruder 2, and so on. When more than one preset fits a tool as well, such as `Snow White` and `Translucent White` for a tool the printer calls White, it shows a list for that slot instead, with its best guess first. Pick one in each list and press Select.
 
 The first run makes OrcaSlicer ask for permission to reach the printer: allow it, then run the command again.
 
@@ -16,7 +16,7 @@ This plugin was called **PrusaLink Filament Match** up to version 0.2.0. OrcaSli
 
 ## What it needs
 
-- **A Prusa printer with PrusaLink.** With [Buddy firmware with Filament Slots](https://github.com/hyiger/Prusa-Firmware-Buddy), `v6.9.2-hy.3` or later, it reports each tool's vendor, material and color, which you set on the printer under Filament > Filament slots. Stock Prusa firmware reports less: see [Stock firmware](#stock-firmware).
+- **A Prusa printer with PrusaLink.** With [Buddy firmware with Filament Slots](https://github.com/hyiger/Prusa-Firmware-Buddy), `v6.9.2-hy.3` or later, it reports each tool's vendor, material and color, which you set on the printer under Filament > Filament slots, and its nozzle, from the printer's nozzle settings. Stock Prusa firmware reports less: see [Stock firmware](#stock-firmware).
 - **Presets for your filaments.** Any filament preset the slot's dropdown offers can be selected: a vendor's preset, one you saved, or one from a bundle such as [Filament DB Sync](https://github.com/hyiger/orcaslicer-filament-db-plugin)'s. Presets you hid, or that are not compatible with the printer, are left out.
 
 ## Settings
@@ -56,12 +56,24 @@ The list also notes:
 - **An abrasive preset in the tool's color** that was passed over, as the nozzle is not hardened.
 - **Abrasive filament** on a nozzle that is not hardened, when it is the only match.
 - **No vendor** from the printer, such as for filament loaded from G-code.
-- **A nozzle unlike the printer profile's.** OrcaSlicer slices for the profile's nozzles, so pick the printer profile for the nozzles that are installed.
-- **Empty tools**, whose slots are left alone, and **tools beyond the project's filament slots**. Add filament slots to the project for those.
+- **A nozzle of the other flow** than the extruder is sliced for: see [Nozzles](#nozzles).
+- **A nozzle unlike the printer preset's**, for a tool beyond its extruders, which is sliced for the last extruder's nozzle. Pick a printer preset with an extruder for each tool.
+- **Empty tools**, whose slots are left alone, though their nozzles are set, and **tools beyond the project's filament slots**. Add filament slots to the project for those.
 
 If the Filament tab has unsaved changes, OrcaSlicer asks about them before it switches presets, as when you pick one yourself. Cancel stops the command, and the slots changed before it stay changed.
 
 The slot's color is not changed. OrcaSlicer's plugin API selects presets but cannot set a slot's color. When you pick a preset yourself, the slot takes the preset's default color, if it has one. A preset the plugin selects does not, so the slot keeps the color it had. Set it by hand if you want it to match.
+
+## Nozzles
+
+Each extruder of the printer preset gets the nozzle of its tool: tool 1's goes to extruder 1, tool 2's to extruder 2, and so on. The command sets two of the printer preset's settings, which are on its Extruder page:
+
+- **Nozzle diameter**, to the tool's, such as 0.25 mm.
+- **Nozzle type**, to hardened steel for a nozzle the printer calls hardened, and to brass for one it does not. A type that is already right stays: tungsten carbide for a hardened nozzle, or stainless steel for one that is not.
+
+The printer does not detect its nozzles: it reports what you set in its nozzle settings, so set them there first. The list shows each change, such as `Extruders 5, 6, 7 and 8: 0.25 mm brass nozzle, in place of 0.4 mm hardened steel`, and OK makes them with the filament presets. The printer preset is then modified, as when you edit it yourself, so save it to keep the nozzles. A tool beyond the printer preset's extruders changes none.
+
+**High flow is only noted.** OrcaSlicer keeps whether an extruder is sliced for a high-flow nozzle or a standard one in the project. You pick it in the sidebar, among the flows the printer preset offers, and a plugin can change only presets. Where a tool's nozzle has the other flow, such as a standard nozzle on an extruder sliced for high flow, the list says so and leaves it as it is. OrcaSlicer's CORE One INDX profiles offer only high flow, and their start G-code tells the printer that every tool a print uses has a high-flow nozzle. So the printer reports a mismatch for each such tool with a standard nozzle.
 
 ## Stock firmware
 
@@ -70,6 +82,7 @@ Stock Prusa firmware reports over PrusaLink only the material of the filament in
 - **Only a project with one filament slot can be synced.** The printer names the material in the tool or MMU slot in use, which may be any of several, so for a project with more filament slots, such as one for an XL, a Core One INDX or a printer with an MMU3, the command stops.
 - **Slot 1 is matched by material alone.** Every installed preset of that material fits as well, so the list offers them all, with a `Generic` preset first. The slot's own preset stays first when it is of that material.
 - **Abrasive filament is not put last,** as the printer does not say whether the nozzle is hardened.
+- **The extruders are left as they are,** as the printer reports no nozzle per tool.
 
 ## Development
 
@@ -79,7 +92,7 @@ python -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-`pytest` fails below 100% line and branch coverage. Tests run against a stand-in for OrcaSlicer's `orca` module and a stand-in PrusaLink printer served over real HTTP, with Filament Slots or as stock firmware, in `tests/conftest.py`. They hold the rules found by testing in OrcaSlicer: a slot's selector offers only presets that are shown and compatible, or the slot's own, and takes a preset by its internal name; `find_preset()` returns the edited copy of the selected preset. The printer takes an API key or the firmware's RFC 2069 Digest.
+`pytest` fails below 100% line and branch coverage. Tests run against a stand-in for OrcaSlicer's `orca` module and a stand-in PrusaLink printer served over real HTTP, with Filament Slots or as stock firmware, in `tests/conftest.py`. They hold the rules found by testing in OrcaSlicer: a slot's selector offers only presets that are shown and compatible, or the slot's own, and takes a preset by its internal name; `find_preset()` returns the edited copy of the selected preset. The stand-in for the printer preset's editor follows OrcaSlicer 2.5.3's source, which the steps under [Testing in OrcaSlicer](#testing-in-orcaslicer) have yet to confirm: a change is staged, then committed whole, and a setting or value the Printer tab does not take fails the commit and changes nothing. The printer takes an API key or the firmware's RFC 2069 Digest.
 
 To check the PrusaLink side against what the firmware sends byte for byte, run [prusalink-mock](https://github.com/hyiger/prusalink-mock) and point the printer's connection at `http://127.0.0.1:8088`, with API key `mockKeyTest2345`, or user `maker` and the same password.
 
@@ -104,3 +117,7 @@ The unit tests cannot reach the steps below, which need the running app.
 - [ ] Set the printer's connection to Prusa Connect, and put the printer's address and API key in `address` and `api_key`. Sync reads the printer, and printing still goes through Prusa Connect.
 - [ ] Sync a one-slot project on a printer with stock firmware and PLA loaded. The list offers the installed PLA presets for slot 1, `Generic PLA` first, and says the printer reports only the material.
 - [ ] Edit the filament in slot 1, then sync from a printer whose tool 1 holds another filament. OrcaSlicer asks about the edit, and Cancel leaves the slot and the edit as they were.
+- [ ] Select the `Prusa CORE One INDX 8T HF 0.4 nozzle` printer, and have prusalink-mock report 0.25 mm nozzles that are not high flow in tools 5 to 8. Sync. The list shows `Extruders 1, 2, 3 and 4: 0.4 mm brass nozzle, in place of 0.4 mm hardened steel`, the same for 5 to 8 at 0.25 mm, and that 5 to 8 are sliced for high flow. Press OK. The Printer tab's Extruder page shows 0.25 mm and Brass for extruder 5, the printer preset is marked modified, and no dialog asks about it. The process and filament presets stay selected.
+- [ ] Save that printer preset and sync again. Nothing is changed for the nozzles.
+- [ ] Slice a project that uses extruder 5. The G-code's nozzle check reads `M862.1 T4 P0.25`.
+- [ ] Edit something in the printer preset, then sync with a nozzle to change. The nozzles join the edit without a prompt, and the edit stays.

@@ -4,9 +4,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "PrusaLink Filament Sync"
-# description = "Selects, for each filament slot, the installed filament preset that matches what a Prusa printer reports loaded in that tool."
+# description = "Selects, for each filament slot, the installed filament preset that matches what a Prusa printer reports loaded in that tool, and sets each extruder to the tool's nozzle."
 # author = "hyiger"
-# version = "0.3.0"
+# version = "0.4.0"
 # type = "script"
 # ///
 """PrusaLink Filament Sync -- selects the filament presets that match what a Prusa printer holds.
@@ -16,9 +16,13 @@ PrusaLink, and selects, for that tool's filament slot, the installed filament pr
 any preset the slot's dropdown offers, from a vendor, a bundle or the user. Where several fit as well,
 the user picks among them in an HTML dialog.
 
+It also sets each extruder of the printer preset to the nozzle of its tool, tool N's to extruder N: its
+diameter, and whether it is hardened. Whether a nozzle is high flow, OrcaSlicer keeps in the project, which a
+plugin cannot change, so a nozzle of the other flow is only noted.
+
 Buddy firmware with Filament Slots reports every tool at GET /api/v1/tools. Stock firmware reports only the
 material of the active tool, at GET /api/printer, so a project with one filament slot is matched by material
-alone.
+alone, and the extruders are left as they are.
 """
 import dataclasses
 import http.client
@@ -75,6 +79,18 @@ NUMBER_LIST = re.compile(r"[+-]?\d*\.?\d+%?(,[+-]?\d*\.?\d+%?)*")
 PRINTER_PART = re.compile(r"@[^-]*")
 # OrcaSlicer's mark on a preset with unsaved edits.
 MODIFIED_MARK = "* "
+# Two nozzle diameters closer than this are one.
+NOZZLE_TOLERANCE = 0.001
+# OrcaSlicer's nozzle materials, by whether they take abrasive filament, which is what the printer's hardened
+# means. A nozzle of the other kind, or of no material, becomes HARD_NOZZLE or SOFT_NOZZLE.
+HARD_NOZZLES = frozenset({"hardened_steel", "tungsten_carbide"})
+SOFT_NOZZLES = frozenset({"brass", "stainless_steel"})
+HARD_NOZZLE, SOFT_NOZZLE = "hardened_steel", "brass"
+NOZZLE_MATERIALS = {"hardened_steel": "hardened steel", "tungsten_carbide": "tungsten carbide",
+                    "stainless_steel": "stainless steel", "brass": "brass"}
+# The flows OrcaSlicer slices an extruder's nozzle for. A Hybrid extruder holds a nozzle of each.
+STANDARD_FLOW = "Standard"
+HIGH_FLOWS = frozenset({"High Flow", "TPU High Flow", "E3D High Flow", "Extra High Flow"})
 
 # The dialog where the user picks among presets that fit a tool as well, sized in DIPs. A row's detail
 # wraps at about PICKER_DETAIL_LENGTH characters, and the rows scroll when they still do not fit.
@@ -288,8 +304,8 @@ class Printer:
 
 @dataclasses.dataclass
 class Tool:
-    """What the printer reports about one tool. An empty tool has no material, and *hardened* is None where the
-    printer does not say."""
+    """What the printer reports about one tool. An empty tool has no material. Its nozzle's diameter, *hardened*
+    and *high_flow* are None where the printer does not say."""
     number: int
     material: str
     vendor: str
@@ -297,6 +313,7 @@ class Tool:
     color_hex: tuple | None
     nozzle: float | None
     hardened: bool | None
+    high_flow: bool | None
 
     def describe(self):
         return " ".join(part for part in (self.vendor, self.material) if part)
@@ -317,14 +334,19 @@ def read_tool(key, entry):
         return None
     material, vendor, color, color_hex = (text.strip() for text in texts)
     nozzle = entry.get("nozzle_diameter")
+
+    def flag(field):
+        return value if isinstance(value := entry.get(field), bool) else None
+
     return Tool(
         number=int(key),
         material=material if entry["loaded"] else "",
         vendor="" if UNNAMED_ENTRY.fullmatch(vendor) else vendor,
         color="" if UNNAMED_ENTRY.fullmatch(color) else color,
         color_hex=parse_color(color_hex),
-        nozzle=nozzle if type(nozzle) in (int, float) else None,
-        hardened=entry.get("hardened") is True,
+        nozzle=nozzle if type(nozzle) in (int, float) and nozzle > 0 else None,
+        hardened=flag("hardened"),
+        high_flow=flag("high_flow"),
     )
 
 
@@ -345,7 +367,7 @@ def stock_tool(body):
     if not isinstance(material, str):
         raise SyncError("The printer's reply does not say what filament it holds.")
     material = material.strip()
-    return Tool(1, "" if material == NO_FILAMENT else material, "", "", None, None, None)
+    return Tool(1, "" if material == NO_FILAMENT else material, "", "", None, None, None, None)
 
 
 def lab(rgb):
@@ -561,7 +583,7 @@ def step_notes(step, nozzles):
     if not tool.vendor and not step.kept:
         notes.append("the printer names no vendor")
     profile_nozzle = nozzles[min(tool.number, len(nozzles)) - 1] if nozzles else None
-    if tool.nozzle is not None and profile_nozzle is not None and abs(tool.nozzle - profile_nozzle) > 0.001:
+    if tool.nozzle is not None and profile_nozzle is not None and abs(tool.nozzle - profile_nozzle) > NOZZLE_TOLERANCE:
         notes.append(f"the tool has a {tool.nozzle:g} mm nozzle, and the printer profile {profile_nozzle:g} mm")
     return notes
 
@@ -621,9 +643,95 @@ def pick(steps, nozzles, notes):
     return [(step, step.options[index]) for index, step in zip(picks, shown)]
 
 
+def config_items(bundle, key):
+    """The items of a list setting of the printer preset or the project, which OrcaSlicer separates with commas."""
+    return [item.strip() for item in (bundle.full_config_value(key) or "").split(",") if item.strip()]
+
+
+def nozzle_text(diameter, material):
+    """Name a nozzle as the confirmation does, such as 0.4 mm brass."""
+    return " ".join(part for part in (f"{float(diameter):g} mm", NOZZLE_MATERIALS.get(material)) if part)
+
+
+@dataclasses.dataclass
+class Extruders:
+    """The printer preset's extruders, each with the nozzle of its tool. *diameters* are as they will be, and
+    *settings* maps each setting to change to its new value. *changes* lists (extruder, was, now)."""
+    diameters: list
+    settings: dict
+    changes: list
+
+    def lines(self):
+        """A line per change, naming every extruder that it makes alike."""
+        groups = {}
+        for number, was, now in self.changes:
+            groups.setdefault((now, was), []).append(number)
+        return [f"{numbered('Extruder', numbers)}: {now} nozzle, in place of {was}"
+                for (now, was), numbers in groups.items()]
+
+
+def plan_extruders(bundle, tools):
+    """Give extruder N the nozzle of tool N: its diameter, and a material that is hardened as the tool's is.
+
+    A tool beyond the printer preset's extruders, or one that does not say, changes none. A material that is
+    already of the right kind, such as stainless steel for a nozzle that is not hardened, stays.
+    """
+    diameters = config_items(bundle, "nozzle_diameter")
+    materials = config_items(bundle, "nozzle_type") or ["undefine"]
+    # OrcaSlicer gives an extruder that a list setting has no value for the setting's first value.
+    materials += materials[:1] * (len(diameters) - len(materials))
+    new_diameters, new_materials, changes = list(diameters), list(materials), []
+    for number, tool in sorted(tools.items()):
+        if number > len(diameters):
+            continue
+        index = number - 1
+        if tool.nozzle is not None and abs(tool.nozzle - float(diameters[index])) > NOZZLE_TOLERANCE:
+            new_diameters[index] = f"{tool.nozzle:g}"
+        kinds, material = (HARD_NOZZLES, HARD_NOZZLE) if tool.hardened else (SOFT_NOZZLES, SOFT_NOZZLE)
+        if tool.hardened is not None and materials[index] not in kinds:
+            new_materials[index] = material
+        if (new_diameters[index], new_materials[index]) != (diameters[index], materials[index]):
+            changes.append((number, nozzle_text(diameters[index], materials[index]),
+                            nozzle_text(new_diameters[index], new_materials[index])))
+    settings = {key: ",".join(new) for key, old, new in (("nozzle_diameter", diameters, new_diameters),
+                                                         ("nozzle_type", materials, new_materials)) if new != old}
+    return Extruders(new_diameters, settings, changes)
+
+
+def flow_notes(bundle, tools):
+    """Note the extruders that OrcaSlicer slices for a nozzle of another flow than the tool's.
+
+    OrcaSlicer keeps the flow in the project, chosen in the sidebar among those the printer preset offers, and a
+    plugin can change only presets. A Hybrid extruder holds a nozzle of each flow, so it suits either.
+    """
+    flows = config_items(bundle, "nozzle_volume_type")
+    standard, high = [], []
+    for number, tool in sorted(tools.items()):
+        if tool.high_flow is None or number > len(flows):
+            continue
+        if tool.high_flow and flows[number - 1] == STANDARD_FLOW:
+            high.append(number)
+        elif not tool.high_flow and flows[number - 1] in HIGH_FLOWS:
+            standard.append(number)
+    notes = []
+    if standard:
+        notes.append(f"Sliced for high flow, but the tool's nozzle is standard flow: {numbered('extruder', standard)}")
+    if high:
+        notes.append(f"Sliced for standard flow, but the tool's nozzle is high flow: {numbered('extruder', high)}")
+    return notes
+
+
+def set_extruders(settings):
+    """Change the printer preset as editing it by hand does: OrcaSlicer leaves the change unsaved."""
+    transaction = orca.host.preset.printer.begin_update()
+    for key, value in settings.items():
+        transaction.set(key, value)
+    transaction.commit()
+
+
 def sync(config):
-    """Select, for each loaded tool of the printer, the installed preset that fits it best, or the one the user
-    picks where several fit as well."""
+    """Give each extruder of the printer preset the nozzle of its tool, and select, for each loaded tool of the
+    printer, the installed preset that fits it best, or the one the user picks where several fit as well."""
     bundle = orca.host.preset_bundle()
     tools, unreadable, stock = Printer(bundle, config).tools()
     if not tools and not unreadable:
@@ -639,16 +747,21 @@ def sync(config):
     # A slot may hold a preset the dropdown no longer offers, such as a hidden one, and it can keep it.
     current = [preset_candidate(preset) if (preset := bundle.filaments.find_preset(name)) is not None else None
                for name in slot_names]
-    nozzles = [float(item) for item in (bundle.full_config_value("nozzle_diameter") or "").split(",") if item]
+    extruders = plan_extruders(bundle, tools)
+    # The nozzles as they will be, so that only a tool beyond the extruders can differ from its extruder's.
+    nozzles = [float(diameter) for diameter in extruders.diameters]
     loaded = [tool for _, tool in sorted(tools.items()) if tool.material]
     steps = [Step(tool, current[tool.number - 1].label if current[tool.number - 1] else slot_names[tool.number - 1],
                   *options(tool, presets, current[tool.number - 1]))
              for tool in loaded if tool.number <= len(slot_names)]
 
+    nozzle_lines = extruders.lines()
     lines = [step_line(step, nozzles) for step in steps]
-    others = []
+    others = flow_notes(bundle, tools)
     if empty := [tool.number for _, tool in sorted(tools.items()) if not tool.material]:
-        others.append(f"Empty on the printer, so left alone: {numbered('tool', empty)}")
+        # Its nozzle is still set, so the note names what is left alone.
+        others.append(f"Empty on the printer, so {'their slots are' if len(empty) > 1 else 'its slot is'} left alone: "
+                      f"{numbered('tool', empty)}")
     if beyond := [tool.number for tool in loaded if tool.number > len(slot_names)]:
         slots = f"{len(slot_names)} filament slot{'s' if len(slot_names) != 1 else ''}"
         others.append(f"Not in this project, which has {slots}: {numbered('tool', beyond)}")
@@ -661,20 +774,32 @@ def sync(config):
     # Where several presets fit a tool as well, the user picks; that dialog also confirms the rest.
     asked = any(len(step.options) > 1 for step in steps)
     if asked:
-        picked = pick(steps, nozzles, [line for step, line in zip(steps, lines) if not step.options] + others)
+        picked = pick(steps, nozzles,
+                      nozzle_lines + [line for step, line in zip(steps, lines) if not step.options] + others)
         if picked is None:
             raise SyncError("Nothing was changed.")
     else:
         picked = [(step, step.preset) for step in steps if step.options]
     changes = [(step, preset) for step, preset in picked if preset.name != slot_names[step.tool.number - 1]]
-    lines += others
-    if not changes:
+    lines = nozzle_lines + lines + others
+    if not changes and not extruders.settings:
         return "Nothing to change.\n\n" + "\n".join(lines)
-    question = "Select these filament presets to match the printer?\n\n" + "\n".join(lines)
+    actions = ["set these nozzles"] * bool(extruders.settings) + ["select these filament presets"] * bool(changes)
+    question = f"{' and '.join(actions).capitalize()} to match the printer?\n\n" + "\n".join(lines)
     if not asked and not confirmed(question, SYNC_NAME):
         raise SyncError("Nothing was changed.")
 
-    selected, refused = [], []
+    # The nozzles go first, since a filament preset may be meant for a nozzle.
+    done, refused = [], []
+    if extruders.settings:
+        try:
+            set_extruders(extruders.settings)
+        except (ValueError, RuntimeError) as error:
+            refused.append(f"OrcaSlicer would not set the nozzles: {error}")
+        else:
+            done.append(f"Set the nozzles of {numbered('extruder', [number for number, *_ in extruders.changes])}. "
+                        "Save the printer preset to keep them.")
+    selected = []
     for step, preset in changes:
         try:
             orca.host.preset.filament.begin_update(slot_number=step.tool.number, preset_name=preset.name).commit()
@@ -683,13 +808,15 @@ def sync(config):
             refused.append(f"OrcaSlicer would not select {preset.label} for slot {step.tool.number}: {error}")
         except RuntimeError as error:
             # The user cancelled the prompt about unsaved edits, so the rest is left as it is.
-            done = f" Slots changed before it: {', '.join(map(str, selected))}." if selected else ""
-            raise SyncError(f"Stopped at slot {step.tool.number}: {error}.{done}") from error
+            before = [f"Slots changed before it: {', '.join(map(str, selected))}."] if selected else []
+            raise SyncError(" ".join([f"Stopped at slot {step.tool.number}: {error}.", *before, *done])) from error
         else:
             selected.append(step.tool.number)
-    if not selected:
+    if selected:
+        done.append(f"Selected filament presets for {numbered('slot', selected)}.")
+    if not done:
         raise SyncError("\n".join([*refused, "Nothing was changed."]))
-    return "\n".join([f"Selected filament presets for {numbered('slot', selected)}.", *refused])
+    return "\n".join([*done, *refused])
 
 
 def run_sync(config):
