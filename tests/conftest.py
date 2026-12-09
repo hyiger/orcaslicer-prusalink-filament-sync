@@ -144,6 +144,53 @@ class FakeFilamentEditor:
         return SimpleNamespace(commit=lambda: None)
 
 
+class FakePrinterEditor:
+    """orca.host.preset.printer, which edits the selected printer preset as the Printer tab does, unsaved.
+
+    As in OrcaSlicer, set() refuses a setting staged before but checks nothing else, and commit() refuses a
+    setting the printer preset does not have or a value that does not parse, and then changes nothing.
+    """
+
+    # The printer settings the plugin may set, and the values OrcaSlicer parses for each.
+    VALUES = {
+        "nozzle_diameter": re.compile(r"\d*\.?\d+(,\d*\.?\d+)*"),
+        "nozzle_type": re.compile(r"(undefine|hardened_steel|stainless_steel|tungsten_carbide|brass|nil)"
+                                  r"(,(undefine|hardened_steel|stainless_steel|tungsten_carbide|brass|nil))*"),
+    }
+
+    def __init__(self, state):
+        self.state = state
+        self.commits = []
+        # What commit() raises instead, as for a printer preset the user switched away from meanwhile.
+        self.error = None
+
+    def begin_update(self, preset_name=""):
+        assert preset_name == "", "the plugin edits the selected printer preset, whatever it is"
+        staged = {}
+
+        def stage(key, value):
+            if key in staged:
+                raise ValueError(f'Setting "{key}" is already staged in this transaction')
+            staged[key] = value
+
+        def commit():
+            if self.error is not None:
+                raise self.error
+            for key, value in staged.items():
+                if key not in self.VALUES:
+                    raise ValueError(f'Unknown printer preset setting "{key}"')
+                if not self.VALUES[key].fullmatch(value):
+                    raise ValueError(f"Invalid value for {key}: {value}")
+            for key, value in staged.items():
+                if key == "nozzle_diameter":
+                    self.state.nozzle = value
+                else:
+                    self.state.config[key] = value
+            self.commits.append(dict(staged))
+
+        return SimpleNamespace(set=stage, commit=commit)
+
+
 class FakePrinter:
     """PrusaLink on Buddy firmware with Filament Slots, which takes an API key or RFC 2069 Digest.
 
@@ -167,9 +214,9 @@ class FakePrinter:
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.address = f"127.0.0.1:{self.server.server_address[1]}"
 
-    def tool(self, material="", vendor="", color="", color_hex="", nozzle=0.4, hardened=False):
+    def tool(self, material="", vendor="", color="", color_hex="", nozzle=0.4, hardened=False, high_flow=True):
         return {"loaded": bool(material), "material": material, "vendor": vendor, "color": color,
-                "color_hex": color_hex, "nozzle_diameter": nozzle, "hardened": hardened, "high_flow": True}
+                "color_hex": color_hex, "nozzle_diameter": nozzle, "hardened": hardened, "high_flow": high_flow}
 
     def authorized(self, headers):
         if headers.get("X-Api-Key") == self.api_key:
@@ -299,7 +346,8 @@ def printer():
 
 @pytest.fixture
 def app(orca, plugin, printer):
-    """A running OrcaSlicer with the plugin loaded and a 0.4 mm nozzle.
+    """A running OrcaSlicer with the plugin loaded and one extruder, with a 0.4 mm brass nozzle sliced for high
+    flow: the nozzle of the printer's tool() as it comes.
 
     The printer preset has a PrusaLink connection with an API key. Leaving `slots` empty gives the project
     one filament slot, which holds the selected preset.
@@ -309,6 +357,8 @@ def app(orca, plugin, printer):
     state = SimpleNamespace(nozzle="0.4", config={
         "host_type": "prusalink", "print_host": printer.address, "printhost_authorization_type": "key",
         "printhost_apikey": printer.api_key, "printhost_user": "", "printhost_password": "",
+        # nozzle_volume_type is the project's, which full_config_value() also reads.
+        "nozzle_type": "brass", "nozzle_volume_type": "High Flow",
     })
     bundle = SimpleNamespace(
         filaments=filaments,
@@ -317,10 +367,11 @@ def app(orca, plugin, printer):
     )
     orca.host.preset_bundle = lambda: bundle
     orca.host.preset.filament = FakeFilamentEditor(filaments, slots)
+    orca.host.preset.printer = FakePrinterEditor(state)
     command = plugin.SyncFromPrusaLink()
     command.config = {}
     return SimpleNamespace(
         filaments=filaments, state=state, plugin=plugin, orca=orca, printer=printer, slots=slots,
-        editor=orca.host.preset.filament, sync=command.execute, config=command.config,
-        notifications=orca.host.ui.notifications, dialogs=orca.host.ui.dialogs,
+        editor=orca.host.preset.filament, printer_editor=orca.host.preset.printer, sync=command.execute,
+        config=command.config, notifications=orca.host.ui.notifications, dialogs=orca.host.ui.dialogs,
     )

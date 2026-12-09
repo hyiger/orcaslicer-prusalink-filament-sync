@@ -189,6 +189,16 @@ class TestStockFirmware:
         assert selected(app) == [(1, "Generic PETG")]
         assert [path for path, _ in app.printer.requests] == ["/api/v1/tools", "/api/printer"]
 
+    def test_leaves_the_extruders_alone(self, app):
+        """Stock firmware says nothing of the nozzles."""
+        app.state.config["nozzle_type"] = "undefine"
+        app.state.config["nozzle_volume_type"] = "Standard"
+        app.printer.material = "---"
+        assert app.sync().message == ("Nothing to change.\n\nEmpty on the printer, so its slot is left alone: tool 1\n"
+                                      "The printer's firmware reports only the material, not the vendor or color, "
+                                      "so slot 1 is matched by material alone")
+        assert nozzles_set(app) == []
+
     def test_keeps_a_slots_preset_of_that_material(self, app):
         stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
         slots(app, "Spike PLA Red")
@@ -205,7 +215,7 @@ class TestStockFirmware:
 
     def test_no_filament_leaves_the_slot_alone(self, app):
         app.printer.material = "---"
-        assert app.sync().message == ("Nothing to change.\n\nEmpty on the printer, so left alone: tool 1\n"
+        assert app.sync().message == ("Nothing to change.\n\nEmpty on the printer, so its slot is left alone: tool 1\n"
                                        "The printer's firmware reports only the material, not the vendor or color, "
                                        "so slot 1 is matched by material alone")
 
@@ -241,7 +251,7 @@ class TestReadingATool:
             "color_hex": "#3D3E3DFF", "nozzle_diameter": 0.6, "hardened": True, "high_flow": False,
         }}})
         assert unreadable == []
-        assert tools == {2: plugin.Tool(2, "PETG", "Prusament", "Galaxy Black", (0x3D, 0x3E, 0x3D), 0.6, True)}
+        assert tools == {2: plugin.Tool(2, "PETG", "Prusament", "Galaxy Black", (0x3D, 0x3E, 0x3D), 0.6, True, False)}
 
     def test_an_empty_tool_has_no_material(self, plugin):
         tools, _ = plugin.parse_tools({"tools": {"1": {"loaded": False, "material": "PLA"}}})
@@ -257,7 +267,12 @@ class TestReadingATool:
         ({"nozzle_diameter": True}, "nozzle", None),
         ({"nozzle_diameter": "0.4"}, "nozzle", None),
         ({"nozzle_diameter": 1}, "nozzle", 1),
-        ({"hardened": "true"}, "hardened", False),
+        ({"nozzle_diameter": 0}, "nozzle", None),
+        ({"nozzle_diameter": -0.4}, "nozzle", None),
+        ({"hardened": "true"}, "hardened", None),
+        ({}, "hardened", None),
+        ({"high_flow": 1}, "high_flow", None),
+        ({}, "high_flow", None),
         ({"color_hex": "red"}, "color_hex", None),
         ({}, "color_hex", None),
     ])
@@ -750,7 +765,7 @@ class TestPicking:
         [window] = app.orca.host.ui.windows
         assert [(row["slot"], len(row["options"])) for row in window.data["rows"]] == [(1, 2), (2, 1)]
         assert window.data["notes"] == ("Slot 3: left alone, as no installed preset is Spike PETG\n"
-                                        "Empty on the printer, so left alone: tool 4")
+                                        "Empty on the printer, so its slot is left alone: tool 4")
         assert window.size == (680, 160 + 2 * 62 + 2 * 18)
         assert selected(app) == [(1, "Pro PCTG Snow White"), (2, "Spike PLA Red")]
 
@@ -786,7 +801,7 @@ class TestPicking:
         assert not app.editor.selections
 
     def test_a_label_cannot_end_the_pages_script(self, plugin, orca):
-        tool = plugin.Tool(1, "PLA", "Spike", "White", (255, 255, 255), 0.4, False)
+        tool = plugin.Tool(1, "PLA", "Spike", "White", (255, 255, 255), 0.4, False, True)
         presets = [plugin.Candidate("a", "</script><b>", "Spike", "PLA", None, False, frozenset()),
                    plugin.Candidate("b", "Spike PLA", "Spike", "PLA", None, False, frozenset())]
         step = plugin.Step(tool, "Old", presets, False)
@@ -799,7 +814,7 @@ class TestPicking:
     @pytest.mark.parametrize("was, height", [("Old", 160 + 62), ("x" * 120, 160 + 62 + 2 * 18)])
     def test_a_long_detail_makes_room_for_its_lines(self, plugin, orca, was, height):
         """The rows scroll when they do not fit, but Select and Cancel stay in view."""
-        tool = plugin.Tool(1, "PLA", "Spike", "", None, 0.4, False)
+        tool = plugin.Tool(1, "PLA", "Spike", "", None, 0.4, False, True)
         presets = [plugin.candidate(f"p{n}", f"Spike PLA {n}", {}) for n in range(2)]
         orca.host.ui.picks = lambda rows: [0]
         plugin.pick([plugin.Step(tool, was, presets, False)], [0.4], [])
@@ -825,7 +840,7 @@ class TestSlots:
         assert app.dialogs == ["Select these filament presets to match the printer?\n\n"
                                f"Slot 1: Spike PLA Red, in place of {SYSTEM}\n"
                                f"Slot 3: Spike PETG Blue, in place of {SYSTEM}\n"
-                               "Empty on the printer, so left alone: tool 2\n"
+                               "Empty on the printer, so its slot is left alone: tool 2\n"
                                "Not in this project, which has 3 filament slots: tools 5 and 6\n"
                                "Could not read what the printer sent for tool 9"]
         assert selected(app) == [(1, "Spike PLA Red"), (3, "Spike PETG Blue")]
@@ -836,7 +851,7 @@ class TestSlots:
         load(app, app.printer.tool(), app.printer.tool(), app.printer.tool("PETG", "Spike", "Blue", "#0000FF"))
         result = app.sync()
         assert result.message == ("Nothing to change.\n\n"
-                                  "Empty on the printer, so left alone: tools 1 and 2\n"
+                                  "Empty on the printer, so their slots are left alone: tools 1 and 2\n"
                                   "Not in this project, which has 1 filament slot: tool 3")
 
     def test_lists_three_numbers_with_commas(self, plugin):
@@ -898,18 +913,108 @@ class TestSlots:
         assert selected(app) == [(1, "R&D PLA Red")]
 
 
+def extruders(app, count, material="brass", flow="High Flow"):
+    """Give the printer preset *count* extruders with 0.4 mm nozzles of *material*, sliced for *flow*."""
+    app.state.nozzle = ",".join(["0.4"] * count)
+    app.state.config["nozzle_type"] = ",".join([material] * count)
+    app.state.config["nozzle_volume_type"] = ",".join([flow] * count)
+
+
+def nozzles_set(app):
+    """The settings the run changed in the printer preset, one dict per commit."""
+    return app.printer_editor.commits
+
+
 class TestNozzles:
-    def test_a_nozzle_unlike_the_printer_profiles_is_noted(self, app):
-        """OrcaSlicer slices for the profile's nozzle, so the profile may not suit this tool."""
+    """Tool N's nozzle is extruder N's: its diameter, and whether it is hardened."""
+
+    def test_sets_each_extruder_to_its_tools_nozzle(self, app):
+        """A CORE One INDX with 0.4 mm high-flow nozzles in tools 1 to 4 and 0.25 mm standard ones in 5 to 8,
+        none hardened, on OrcaSlicer's INDX profile, which has 0.4 mm hardened steel nozzles for high flow."""
+        extruders(app, 8, "hardened_steel")
+        load(app, *[app.printer.tool()] * 4, *[app.printer.tool(nozzle=0.25, high_flow=False)] * 4)
+        result = app.sync()
+        assert app.dialogs == [
+            "Set these nozzles to match the printer?\n\n"
+            "Extruders 1, 2, 3 and 4: 0.4 mm brass nozzle, in place of 0.4 mm hardened steel\n"
+            "Extruders 5, 6, 7 and 8: 0.25 mm brass nozzle, in place of 0.4 mm hardened steel\n"
+            "Sliced for high flow, but the tool's nozzle is standard flow: extruders 5, 6, 7 and 8\n"
+            "Empty on the printer, so their slots are left alone: tools 1, 2, 3, 4, 5, 6, 7 and 8"]
+        assert nozzles_set(app) == [{"nozzle_diameter": "0.4,0.4,0.4,0.4,0.25,0.25,0.25,0.25",
+                                     "nozzle_type": ",".join(["brass"] * 8)}]
+        assert (result.status, result.message) == (
+            PluginResult.Success,
+            "Set the nozzles of extruders 1, 2, 3, 4, 5, 6, 7 and 8. Save the printer preset to keep them.")
+
+    def test_sets_the_nozzles_and_selects_the_presets_together(self, app):
         stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
+        extruders(app, 2)
         slots(app, SYSTEM_NAME, SYSTEM_NAME)
-        app.state.nozzle = "0.4,0.6"
-        load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=0.4),
-             app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=0.4))
+        load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000"), app.printer.tool(nozzle=0.6))
+        result = app.sync()
+        assert app.dialogs == ["Set these nozzles and select these filament presets to match the printer?\n\n"
+                               "Extruder 2: 0.6 mm brass nozzle, in place of 0.4 mm brass\n"
+                               f"Slot 1: Spike PLA Red, in place of {SYSTEM}\n"
+                               "Empty on the printer, so its slot is left alone: tool 2"]
+        assert nozzles_set(app) == [{"nozzle_diameter": "0.4,0.6"}]
+        assert selected(app) == [(1, "Spike PLA Red")]
+        assert result.message == ("Set the nozzles of extruder 2. Save the printer preset to keep them.\n"
+                                  "Selected filament presets for slot 1.")
+
+    def test_nozzles_that_match_are_left_alone(self, app):
+        stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
+        load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=0.40000001))
         app.sync()
-        assert app.dialogs[-1].endswith(f"Slot 2: Spike PLA Red, in place of {SYSTEM} "
-                                        "(the tool has a 0.4 mm nozzle, and the printer profile 0.6 mm)")
-        assert f"Slot 1: Spike PLA Red, in place of {SYSTEM}\n" in app.dialogs[-1]
+        assert app.dialogs == ["Select these filament presets to match the printer?\n\n"
+                               f"Slot 1: Spike PLA Red, in place of {SYSTEM}"]
+        assert nozzles_set(app) == []
+
+    def test_nothing_to_change(self, app):
+        load(app, app.printer.tool())
+        assert app.sync().message == "Nothing to change.\n\nEmpty on the printer, so its slot is left alone: tool 1"
+        assert nozzles_set(app) == []
+
+    @pytest.mark.parametrize("material, hardened, expected", [
+        ("hardened_steel", False, "brass"),
+        ("undefine", False, "brass"),
+        ("nil", False, "brass"),
+        ("stainless_steel", False, None),
+        ("brass", True, "hardened_steel"),
+        ("undefine", True, "hardened_steel"),
+        ("stainless_steel", True, "hardened_steel"),
+        ("tungsten_carbide", True, None),
+    ])
+    def test_a_material_of_the_right_kind_stays(self, app, material, hardened, expected):
+        """The printer says only whether a nozzle is hardened, so a material that is hardened as it is stays."""
+        extruders(app, 1, material)
+        load(app, app.printer.tool(hardened=hardened))
+        app.sync()
+        assert nozzles_set(app) == ([{"nozzle_type": expected}] if expected else [])
+
+    def test_names_a_nozzle_of_no_material_by_its_diameter(self, app):
+        extruders(app, 1, "undefine")
+        load(app, app.printer.tool(hardened=True))
+        app.sync()
+        assert app.dialogs[-1].startswith("Set these nozzles to match the printer?\n\n"
+                                          "Extruder 1: 0.4 mm hardened steel nozzle, in place of 0.4 mm\n")
+
+    @pytest.mark.parametrize("materials, expected", [
+        ("brass", "brass,hardened_steel"),
+        (None, "undefine,hardened_steel"),
+    ])
+    def test_a_short_material_list_counts_its_first_value_for_the_rest(self, app, materials, expected):
+        """OrcaSlicer reads a list setting with fewer values than extruders as its first value for the rest, and
+        the default for none: nozzle_type is undefine."""
+        extruders(app, 2)
+        app.state.config["nozzle_type"] = materials
+        load(app, app.printer.tool(hardened=None), app.printer.tool(hardened=True))
+        app.sync()
+        assert nozzles_set(app) == [{"nozzle_type": expected}]
+
+    def test_a_tool_that_does_not_say_changes_nothing(self, app):
+        extruders(app, 1, "hardened_steel")
+        load(app, app.printer.tool(nozzle=None, hardened=None))
+        assert app.sync().message.startswith("Nothing to change.")
 
     def test_a_tool_beyond_the_profiles_nozzles_takes_the_last(self, app):
         stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
@@ -925,6 +1030,93 @@ class TestNozzles:
         load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=tool))
         app.sync()
         assert app.dialogs[-1].endswith(f"in place of {SYSTEM}")
+        assert nozzles_set(app) == []
+
+    def test_the_picker_lists_the_nozzles(self, app):
+        """Where several presets fit a tool as well, the picker is the confirmation, nozzles and all."""
+        stock(app, filament("Spike PLA Snow White", "Spike", "PLA", "#FFFFFF"),
+              filament("Spike PLA Translucent White", "Spike", "PLA", "#FFFFFF"))
+        load(app, app.printer.tool("PLA", "Spike", "White", "#FFFFFF", nozzle=0.6))
+        result = app.sync()
+        [window] = app.orca.host.ui.windows
+        assert window.data["notes"] == "Extruder 1: 0.6 mm brass nozzle, in place of 0.4 mm brass"
+        assert app.dialogs == []
+        assert nozzles_set(app) == [{"nozzle_diameter": "0.6"}]
+        assert selected(app) == [(1, "Spike PLA Snow White")]
+        assert result.message.startswith("Set the nozzles of extruder 1.")
+
+    def test_cancel_sets_no_nozzle(self, app):
+        load(app, app.printer.tool(nozzle=0.6))
+        app.orca.host.ui.answer = "cancel"
+        assert app.sync().message == "Nothing was changed."
+        assert nozzles_set(app) == []
+
+    def test_a_refused_change_is_reported_and_the_slots_go_ahead(self, app):
+        stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
+        load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=0.6))
+        app.printer_editor.error = RuntimeError("The edited printer preset is \"Other\"; nothing was applied")
+        result = app.sync()
+        assert result.message == ("Selected filament presets for slot 1.\n"
+                                  "OrcaSlicer would not set the nozzles: "
+                                  "The edited printer preset is \"Other\"; nothing was applied")
+        assert app.state.nozzle == "0.4"
+
+    def test_a_refused_change_alone_changes_nothing(self, app):
+        load(app, app.printer.tool(nozzle=0.6))
+        app.printer_editor.error = ValueError("Invalid value")
+        result = app.sync()
+        assert (result.status, result.message) == (
+            PluginResult.Skipped, "OrcaSlicer would not set the nozzles: Invalid value\nNothing was changed.")
+
+    def test_a_value_the_printer_tab_takes(self, app):
+        """The stand-in parses the values as OrcaSlicer does, so a test fails on one OrcaSlicer would refuse."""
+        extruders(app, 2, "undefine")
+        load(app, app.printer.tool(nozzle=1, hardened=True), app.printer.tool(nozzle=0.25))
+        app.sync()
+        assert nozzles_set(app) == [{"nozzle_diameter": "1,0.25", "nozzle_type": "hardened_steel,brass"}]
+
+    def test_a_cancelled_switch_says_the_nozzles_were_set(self, app):
+        stock(app, filament("Spike PLA Red", "Spike", "PLA", "#FF0000"))
+        load(app, app.printer.tool("PLA", "Spike", "Red", "#FF0000", nozzle=0.6))
+        app.editor.cancelled_slots.add(1)
+        result = app.sync()
+        assert result.message == ('Stopped at slot 1: Switching the edited filament preset to "Spike PLA Red" was '
+                                  "canceled. Set the nozzles of extruder 1. Save the printer preset to keep them.")
+        assert nozzles_set(app) == [{"nozzle_diameter": "0.6"}]
+
+
+class TestFlow:
+    """OrcaSlicer keeps the flow an extruder is sliced for in the project, where a plugin cannot change it."""
+
+    def test_notes_a_nozzle_of_the_other_flow(self, app):
+        extruders(app, 2)
+        app.state.config["nozzle_volume_type"] = "High Flow,Standard"
+        load(app, app.printer.tool(high_flow=False), app.printer.tool(high_flow=True))
+        assert app.sync().message == (
+            "Nothing to change.\n\n"
+            "Sliced for high flow, but the tool's nozzle is standard flow: extruder 1\n"
+            "Sliced for standard flow, but the tool's nozzle is high flow: extruder 2\n"
+            "Empty on the printer, so their slots are left alone: tools 1 and 2")
+        assert nozzles_set(app) == []
+
+    @pytest.mark.parametrize("flow, high_flow", [
+        ("Hybrid", False), ("Hybrid", True), ("TPU High Flow", True), ("Standard", False), ("High Flow", None),
+    ])
+    def test_a_nozzle_of_that_flow_is_not_noted(self, app, flow, high_flow):
+        """A Hybrid extruder holds a nozzle of each flow."""
+        app.state.config["nozzle_volume_type"] = flow
+        load(app, app.printer.tool(high_flow=high_flow))
+        assert "Sliced for" not in app.sync().message
+
+    @pytest.mark.parametrize("flows", [None, ""])
+    def test_a_project_without_flows_notes_none(self, app, flows):
+        app.state.config["nozzle_volume_type"] = flows
+        load(app, app.printer.tool(high_flow=False))
+        assert "Sliced for" not in app.sync().message
+
+    def test_a_tool_beyond_the_extruders_is_not_noted(self, app):
+        load(app, app.printer.tool(), app.printer.tool(high_flow=False))
+        assert "Sliced for" not in app.sync().message
 
 
 class TestRunning:
